@@ -27,6 +27,8 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -51,39 +53,40 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 
 object DebbieColors {
-    val Paper = Color(0xFFF5F3EF)
-    val Bone = Color(0xFFFFFCF6)
-    val Ink = Color(0xFF191713)
-    val Char = Color(0xFF2A2721)
-    val Mute = Color(0xFF8A8783)
-    val Faint = Color(0xFFD9D6D0)
-    val Dust = Color(0xFFECEAE5)
-    val Signal = Color(0xFFD94A2B)
-    val Sap = Color(0xFF3A6B3F)
-    val Amber = Color(0xFFC68A1E)
-    val DarkPaper = Color(0xFF12140F)
-    val DarkBone = Color(0xFF1A1D17)
-    val DarkInk = Color(0xFFF2F1EB)
-    val DarkMute = Color(0xFF8F948D)
-    val DarkFaint = Color(0xFF2B302B)
-    val DarkSignal = Color(0xFFFF8C66)
-    val DarkSap = Color(0xFF8ACB87)
-    val DarkAmber = Color(0xFFE2B65A)
+    val Paper = Color(0xFFF6F5FB)
+    val Bone = Color(0xFFFFFFFF)
+    val Ink = Color(0xFF1A1730)
+    val Char = Color(0xFF5534C4)
+    val Mute = Color(0xFF85819A)
+    val Faint = Color(0xFFDAD6E8)
+    val Dust = Color(0xFFECEAF4)
+    val Signal = Color(0xFF6A45E0)
+    val Sap = Color(0xFF2E6B45)
+    val Amber = Color(0xFF8F5E00)
+    val DarkPaper = Color(0xFF0D0B1A)
+    val DarkBone = Color(0xFF1A1730)
+    val DarkInk = Color(0xFFF3F1FA)
+    val DarkMute = Color(0xFF9490AB)
+    val DarkFaint = Color(0xFF322D4D)
+    val DarkSignal = Color(0xFFA08AFF)
+    val DarkSap = Color(0xFF7FD6A0)
+    val DarkAmber = Color(0xFFEBC063)
+    val Danger = Color(0xFFC2304A)
+    val DarkDanger = Color(0xFFFF7D90)
 }
 
-val JetBrainsMono = FontFamily(
-    Font(R.font.jetbrains_mono_regular, FontWeight.Normal),
-    Font(R.font.jetbrains_mono_medium, FontWeight.Medium),
-    Font(R.font.jetbrains_mono_bold, FontWeight.Bold),
-)
+val AppFont: FontFamily = FontFamily.SansSerif
+val CardShape = RoundedCornerShape(12.dp)
+private val CheckShape = RoundedCornerShape(4.dp)
+val PillShape = RoundedCornerShape(999.dp)
 
 @Composable
 fun DebbieTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
@@ -111,11 +114,11 @@ fun DebbieTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = colors,
         typography = MaterialTheme.typography.copy(
-            bodyLarge = TextStyle(fontFamily = JetBrainsMono, fontSize = 14.sp, lineHeight = 20.sp),
-            bodyMedium = TextStyle(fontFamily = JetBrainsMono, fontSize = 13.sp, lineHeight = 18.sp),
-            labelLarge = TextStyle(fontFamily = JetBrainsMono, fontSize = 12.sp, fontWeight = FontWeight.Bold),
-            headlineMedium = TextStyle(fontFamily = JetBrainsMono, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold),
-            titleMedium = TextStyle(fontFamily = JetBrainsMono, fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold),
+            bodyLarge = TextStyle(fontFamily = AppFont, fontSize = 14.sp, lineHeight = 20.sp),
+            bodyMedium = TextStyle(fontFamily = AppFont, fontSize = 13.sp, lineHeight = 18.sp),
+            labelLarge = TextStyle(fontFamily = AppFont, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+            headlineMedium = TextStyle(fontFamily = AppFont, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold),
+            titleMedium = TextStyle(fontFamily = AppFont, fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold),
         ),
         content = {
             CompositionLocalProvider(LocalTextStyle provides MaterialTheme.typography.bodyLarge) {
@@ -125,10 +128,8 @@ fun DebbieTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
     )
 }
 
-// Flat pressed tint + 2dp Signal focus ring, the universal interaction treatment.
-// Material's round ripple is off-brand on square surfaces, so every Debbie clickable
-// drives this Indication instead. `pressTint` may be transparent for surfaces (like the
-// solid-Ink primary button) that signal press by swapping their fill instead of overlaying.
+// Flat pressed tint plus a 2dp focus ring. `pressTint` may be transparent for surfaces
+// (like the primary button) that signal press by swapping their fill instead.
 private class DebbieIndication(private val pressTint: Color, private val ring: Color) : IndicationNodeFactory {
     override fun create(interactionSource: InteractionSource): DelegatableNode =
         DebbieIndicationNode(interactionSource, pressTint, ring)
@@ -193,26 +194,27 @@ fun DebbieButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifie
     val pressed by interaction.collectIsPressedAsState()
     val dark = MaterialTheme.colorScheme.background == DebbieColors.DarkPaper
     val ink = MaterialTheme.colorScheme.onSurface
-    val signal = MaterialTheme.colorScheme.primary
+    val accent = MaterialTheme.colorScheme.primary
     val fill = when {
         !enabled -> ink.copy(alpha = .18f)
-        pressed -> if (dark) lerp(ink, MaterialTheme.colorScheme.background, .14f) else DebbieColors.Char
-        else -> ink
+        pressed -> if (dark) lerp(accent, MaterialTheme.colorScheme.background, .14f) else DebbieColors.Char
+        else -> accent
     }
-    val content = if (enabled) MaterialTheme.colorScheme.background else ink.copy(alpha = .4f)
+    val content = if (enabled) MaterialTheme.colorScheme.onPrimary else ink.copy(alpha = .4f)
     Row(
         modifier
+            .clip(CardShape)
             .background(fill)
             .clickable(
                 interactionSource = interaction,
-                indication = remember(signal) { DebbieIndication(Color.Transparent, signal) },
+                indication = remember(ink) { DebbieIndication(Color.Transparent, ink) },
                 enabled = enabled,
                 onClick = onClick,
             )
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
-    ) { Text(text.uppercase(), color = content, fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1) }
+    ) { Text(text, color = content, fontFamily = AppFont, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1) }
 }
 
 @Composable
@@ -228,7 +230,7 @@ fun DebbieOutlinedButton(
     val ink = MaterialTheme.colorScheme.onSurface
     val signal = MaterialTheme.colorScheme.primary
     val accent = if (destructive) {
-        if (dark) DebbieColors.DarkSignal else DebbieColors.Signal
+        if (dark) DebbieColors.DarkDanger else DebbieColors.Danger
     } else {
         ink
     }
@@ -237,7 +239,8 @@ fun DebbieOutlinedButton(
     val pressTint = ink.copy(alpha = .08f)
     Row(
         modifier
-            .border(BorderStroke(1.dp, borderColor), RoundedCornerShape(0.dp))
+            .clip(CardShape)
+            .border(BorderStroke(1.dp, borderColor), CardShape)
             .clickable(
                 interactionSource = interaction,
                 indication = remember(pressTint, signal) { DebbieIndication(pressTint, signal) },
@@ -247,18 +250,30 @@ fun DebbieOutlinedButton(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
-    ) { Text(text.uppercase(), color = content, fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1) }
+    ) { Text(text, color = content, fontFamily = AppFont, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1) }
 }
 
 @Composable
-fun DebbieInput(value: String, onValueChange: (String) -> Unit, label: String, modifier: Modifier = Modifier, singleLine: Boolean = true) {
+fun DebbieInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+) {
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
         modifier = modifier.fillMaxWidth(),
         label = { Text(label) },
         singleLine = singleLine,
-        shape = RoundedCornerShape(0.dp),
+        visualTransformation = visualTransformation,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
+        shape = CardShape,
         textStyle = LocalTextStyle.current,
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = MaterialTheme.colorScheme.primary,
@@ -272,8 +287,8 @@ fun DebbieCard(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     Column(
         modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(0.dp))
-            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = .72f)), RoundedCornerShape(0.dp))
+            .background(MaterialTheme.colorScheme.surface, CardShape)
+            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = .72f)), CardShape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) { content() }
@@ -285,7 +300,7 @@ fun Pill(text: String, tone: StatusTone = StatusTone.Mute, selected: Boolean = f
     val color = when (tone) {
         StatusTone.Sap -> if (dark) DebbieColors.DarkSap else DebbieColors.Sap
         StatusTone.Amber -> if (dark) DebbieColors.DarkAmber else DebbieColors.Amber
-        StatusTone.Signal -> if (dark) DebbieColors.DarkSignal else DebbieColors.Signal
+        StatusTone.Signal -> if (dark) DebbieColors.DarkDanger else DebbieColors.Danger
         StatusTone.Mute -> MaterialTheme.colorScheme.onSurface.copy(alpha = .6f)
     }
     val bg = when {
@@ -301,11 +316,11 @@ fun Pill(text: String, tone: StatusTone = StatusTone.Mute, selected: Boolean = f
         label = "pill-border",
     )
     val pill = Modifier
-        .border(1.dp, borderColor, RoundedCornerShape(999.dp))
-        .background(animatedBg, RoundedCornerShape(999.dp))
+        .border(1.dp, borderColor, PillShape)
+        .background(animatedBg, PillShape)
         .padding(horizontal = 12.dp, vertical = 6.dp)
     val label = @Composable {
-        Text(text.uppercase(), color = fg, fontFamily = JetBrainsMono, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Text(text, color = fg, fontFamily = AppFont, fontSize = 12.sp, fontWeight = FontWeight.Bold)
     }
     if (onClick == null) {
         Box(pill) { label() }
@@ -313,7 +328,7 @@ fun Pill(text: String, tone: StatusTone = StatusTone.Mute, selected: Boolean = f
         // Interactive (filter) pill: keep the visual chip small but expand the touch target to 48dp.
         Box(
             Modifier
-                .clip(RoundedCornerShape(999.dp))
+                .clip(PillShape)
                 .clickable(onClick = onClick)
                 .sizeIn(minHeight = 48.dp)
                 .padding(vertical = 4.dp),
@@ -333,14 +348,14 @@ fun EmptyState(title: String, body: String) {
 @Composable
 fun Stat(label: String, value: String, modifier: Modifier = Modifier) {
     DebbieCard(modifier) {
-        Text(label.uppercase(), color = MaterialTheme.colorScheme.onSurface.copy(alpha = .6f), fontFamily = JetBrainsMono, fontSize = 11.sp)
-        Text(value, color = MaterialTheme.colorScheme.onSurface, fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold, fontSize = 24.sp, lineHeight = 28.sp, maxLines = 1)
+        Text(label, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .6f), fontFamily = AppFont, fontSize = 11.sp)
+        Text(value, color = MaterialTheme.colorScheme.onSurface, fontFamily = AppFont, fontWeight = FontWeight.Bold, fontSize = 24.sp, lineHeight = 28.sp, maxLines = 1)
     }
 }
 
 @Composable
 fun ProgressBar(progress: Double, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(999.dp)
+    val shape = PillShape
     val animatedProgress by animateFloatAsState(
         targetValue = progress.coerceIn(0.0, 1.0).toFloat(),
         animationSpec = tween(180, easing = LinearOutSlowInEasing),
@@ -361,12 +376,11 @@ fun ProgressBar(progress: Double, modifier: Modifier = Modifier) {
 fun KeyValue(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .6f), fontSize = 13.sp)
-        Text(value, modifier = Modifier.padding(start = 16.dp), fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold)
+        Text(value, modifier = Modifier.padding(start = 16.dp), fontFamily = AppFont, fontWeight = FontWeight.Bold)
     }
 }
 
-// Square, flat replacement for Material Switch. Off: empty track, ink thumb left.
-// On: Signal track fill, paper thumb right. The Field Instrument has no rounded toggles.
+// Off: empty track, thumb left. On: accent track, thumb right.
 @Composable
 fun DebbieToggle(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier: Modifier = Modifier) {
     val ink = MaterialTheme.colorScheme.onSurface
@@ -381,21 +395,21 @@ fun DebbieToggle(checked: Boolean, onCheckedChange: (Boolean) -> Unit, modifier:
             Modifier
                 .width(46.dp)
                 .height(26.dp)
-                .border(1.dp, ink, RoundedCornerShape(0.dp))
-                .background(if (checked) MaterialTheme.colorScheme.primary else Color.Transparent),
+                .border(1.dp, ink.copy(alpha = .6f), PillShape)
+                .background(if (checked) MaterialTheme.colorScheme.primary else Color.Transparent, PillShape),
         ) {
             Box(
                 Modifier
                     .padding(start = thumbOffset)
                     .align(Alignment.CenterStart)
                     .size(18.dp)
-                    .background(if (checked) MaterialTheme.colorScheme.onPrimary else ink),
+                    .background(if (checked) MaterialTheme.colorScheme.onPrimary else ink, PillShape),
             )
         }
     }
 }
 
-// Square, flat replacement for Material Checkbox. Checked fills with the supplied accent.
+// Checked fills with the supplied accent.
 @Composable
 fun DebbieCheckbox(
     checked: Boolean,
@@ -412,12 +426,12 @@ fun DebbieCheckbox(
         Box(
             Modifier
                 .size(20.dp)
-                .border(1.dp, if (checked) accent else MaterialTheme.colorScheme.onSurface, RoundedCornerShape(0.dp))
-                .background(if (checked) accent else Color.Transparent),
+                .border(1.dp, if (checked) accent else MaterialTheme.colorScheme.onSurface, CheckShape)
+                .background(if (checked) accent else Color.Transparent, CheckShape),
             contentAlignment = Alignment.Center,
         ) {
             if (checked) {
-                Text("✓", color = MaterialTheme.colorScheme.background, fontFamily = JetBrainsMono, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("✓", color = MaterialTheme.colorScheme.background, fontFamily = AppFont, fontWeight = FontWeight.Bold, fontSize = 14.sp)
             }
         }
     }

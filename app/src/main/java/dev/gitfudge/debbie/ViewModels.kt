@@ -5,6 +5,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -144,7 +145,7 @@ class DashboardViewModel @Inject constructor(private val repository: DebbieRepos
             state.value = state.value.copy(showAdd = false, magnet = "", message = "Torrent added.")
             refresh()
         }.onFailure {
-            state.value = state.value.copy(message = it.message ?: "Could not add magnet.")
+            state.value = state.value.copy(message = realDebridErrorMessage(it, "Could not add magnet."))
         }
     }
 
@@ -239,7 +240,7 @@ class DetailViewModel @Inject constructor(
             val generated = repository.unrestrictLinks(links)
             state.value = state.value.copy(directLinks = generated, generating = false, message = null)
         }.onFailure {
-            state.value = state.value.copy(generating = false, message = it.message ?: "Could not generate links.")
+            state.value = state.value.copy(generating = false, message = realDebridErrorMessage(it, "Could not generate links."))
         }
     }
 
@@ -276,13 +277,23 @@ class DetailViewModel @Inject constructor(
     }
 }
 
-data class AccountState(val loading: Boolean = true, val user: RealDebridUser? = null, val message: String? = null)
+data class AccountState(
+    val loading: Boolean = true,
+    val user: RealDebridUser? = null,
+    val message: String? = null,
+    val checkingKey: Boolean = false,
+    val keyMessage: String? = null,
+)
 
 @HiltViewModel
 class AccountViewModel @Inject constructor(
     private val repository: DebbieRepository,
     private val auth: AuthRepository,
     private val settings: SettingsRepository,
+    private val progress: PlaybackProgressRepository,
+    private val store: SecureSessionStore,
+    private val tmdb: TmdbProvider,
+    private val metadata: MetadataRepository,
 ) : ViewModel() {
     val state = MutableStateFlow(AccountState())
 
@@ -293,7 +304,8 @@ class AccountViewModel @Inject constructor(
     fun refresh() = viewModelScope.launch {
         runCatching {
             state.value = state.value.copy(loading = true, message = null)
-            state.value = AccountState(loading = false, user = repository.user())
+            val user = repository.user()
+            state.value = state.value.copy(loading = false, user = user)
         }.onFailure {
             state.value = state.value.copy(loading = false, message = it.message ?: "Could not load account.")
         }
@@ -301,5 +313,29 @@ class AccountViewModel @Inject constructor(
 
     fun setDarkTheme(enabled: Boolean) = viewModelScope.launch { settings.setDarkTheme(enabled) }
     fun setAutoUnrestrict(enabled: Boolean) = viewModelScope.launch { settings.setAutoUnrestrict(enabled) }
-    fun disconnect() = auth.logout()
+    val tmdbKey = store.tmdbKey
+
+    // Checked before saving, so a typo shows up here and not as missing posters later.
+    fun saveTmdbKey(key: String) = viewModelScope.launch {
+        state.value = state.value.copy(checkingKey = true, keyMessage = null)
+        val message = try {
+            if (key.isNotBlank() && !tmdb.accepts(key)) {
+                "TMDB rejected this key."
+            } else {
+                store.setTmdbKey(key)
+                metadata.clear()
+                if (key.isBlank()) "Key removed." else "Key saved."
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            "Can't reach TMDB. The key was not saved."
+        }
+        state.value = state.value.copy(checkingKey = false, keyMessage = message)
+    }
+
+    fun disconnect() {
+        progress.clear()
+        auth.logout()
+    }
 }

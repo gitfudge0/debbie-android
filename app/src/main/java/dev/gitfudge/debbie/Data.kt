@@ -1,6 +1,7 @@
 package dev.gitfudge.debbie
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import androidx.core.content.edit
 import androidx.datastore.core.DataStore
@@ -16,7 +17,11 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -41,6 +46,8 @@ import retrofit2.http.Part
 import retrofit2.http.Path
 import retrofit2.http.Query
 import java.io.File
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -51,6 +58,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore("debbie")
+
+// Also named in res/xml/data_extraction_rules.xml and backup_rules.xml.
+private const val SESSION_PREFS = "debbie_secure_session"
 
 const val RD_CLIENT_ID = "X245A4XAIBGVM"
 private const val DEVICE_GRANT = "http://oauth.net/grant_type/device/1.0"
@@ -230,6 +240,12 @@ interface RealDebridApi {
 // announce when casting it. Far lighter than streaming a raw 4K original to a renderer.
 data class StreamLink(val url: String, val contentType: String)
 
+private const val MAX_SUBTITLE_FILES = 10
+private const val FILE_LIST_ATTEMPTS = 10
+private const val FILE_LIST_INTERVAL_MS = 1_500L
+
+const val HLS_CONTENT_TYPE = "application/x-mpegURL"
+
 interface RealDebridOAuthApi {
     @GET("device/code")
     suspend fun requestDeviceCode(@Query("client_id") clientId: String, @Query("new_credentials") newCredentials: String = "yes"): DeviceCodeResponse
@@ -265,9 +281,24 @@ sealed interface DeviceLoginPoll {
 
 @Singleton
 class SecureSessionStore @Inject constructor(@ApplicationContext context: Context, private val json: Json) {
-    private val prefs = EncryptedSharedPreferences.create(
+    private val prefs = try {
+        openPrefs(context)
+    } catch (_: GeneralSecurityException) {
+        discardAndReopen(context)
+    } catch (_: IOException) {
+        discardAndReopen(context)
+    }
+
+    // A login restored from a backup of an earlier install can't be decrypted, because its
+    // key stayed behind. Dropping it means signing in again instead of crashing at launch.
+    private fun discardAndReopen(context: Context): SharedPreferences {
+        context.deleteSharedPreferences(SESSION_PREFS)
+        return openPrefs(context)
+    }
+
+    private fun openPrefs(context: Context): SharedPreferences = EncryptedSharedPreferences.create(
         context,
-        "debbie_secure_session",
+        SESSION_PREFS,
         MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
         EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
@@ -279,8 +310,17 @@ class SecureSessionStore @Inject constructor(@ApplicationContext context: Contex
         prefs.edit { putString("session", json.encodeToString(AuthSession.serializer(), session)) }
     }
 
+    // Signing out only forgets the login; the TMDB key belongs to the user, not the account.
     fun clear() {
-        prefs.edit { clear() }
+        prefs.edit { remove("session") }
+    }
+
+    private val _tmdbKey = MutableStateFlow(prefs.getString("tmdb_key", null).orEmpty())
+    val tmdbKey: StateFlow<String> = _tmdbKey
+
+    fun setTmdbKey(key: String) {
+        prefs.edit { putString("tmdb_key", key.trim()) }
+        _tmdbKey.value = key.trim()
     }
 }
 
@@ -290,7 +330,7 @@ class SettingsRepository @Inject constructor(@ApplicationContext context: Contex
     private val darkThemeKey = booleanPreferencesKey("dark_theme")
     private val autoUnrestrictKey = booleanPreferencesKey("auto_unrestrict")
 
-    val darkTheme: Flow<Boolean> = dataStore.data.map { it[darkThemeKey] ?: false }
+    val darkTheme: Flow<Boolean> = dataStore.data.map { it[darkThemeKey] ?: true }
     val autoUnrestrict: Flow<Boolean> = dataStore.data.map { it[autoUnrestrictKey] ?: false }
 
     suspend fun setDarkTheme(enabled: Boolean) = dataStore.edit { it[darkThemeKey] = enabled }
@@ -384,6 +424,26 @@ class DebbieRepository @Inject constructor(
         return api.addMagnet(requireSession().authHeader(), magnet.trim()).also { cachedTorrents = emptyList() }
     }
 
+    // Adds a torrent and starts it without a detour through the file picker. A torrent that is
+    // already in the account is reused, because Real-Debrid would otherwise list it twice.
+    suspend fun addAndStart(magnet: String, hash: String): String {
+        torrents(force = true).firstOrNull { it.hash.equals(hash, ignoreCase = true) && !isError(it.status) }?.let { return it.id }
+        val id = addMagnet(magnet).id
+        // Real-Debrid first has to fetch the file list. If that takes long, the detail
+        // screen shows the status and offers the file picker once the list is there.
+        repeat(FILE_LIST_ATTEMPTS) {
+            val torrent = api.getTorrentInfo(requireSession().authHeader(), id)
+            if (isNeedsAction(torrent.status)) {
+                val response = api.selectTorrentFiles(requireSession().authHeader(), id, playableFileIds(torrent.files))
+                if (!response.isSuccessful) throw retrofit2.HttpException(response)
+                return id
+            }
+            if (torrent.status != "magnet_conversion") return id
+            delay(FILE_LIST_INTERVAL_MS)
+        }
+        return id
+    }
+
     suspend fun addTorrentFile(uri: Uri): AddTorrentResponse {
         val temp = File.createTempFile("debbie-upload", ".torrent", context.cacheDir)
         context.contentResolver.openInputStream(uri).use { input ->
@@ -446,18 +506,48 @@ class DebbieRepository @Inject constructor(
         return generated.filter { it.download.isNotBlank() }.distinctBy { it.download }
     }
 
+    // Everything the player needs for one file of a torrent, including its subtitles.
+    suspend fun playback(torrentId: String, fileId: Int): PlaybackRequest {
+        val torrent = torrentInfo(torrentId)
+        val selected = torrent.files.filter { it.selected == 1 }
+        val video = selected.firstOrNull { it.id == fileId } ?: error("This file is no longer in the torrent.")
+        // Links follow the order of the selected files. If Real-Debrid packed the files
+        // into an archive the counts differ and there is nothing to stream.
+        check(torrent.links.size == selected.size) { "Real-Debrid packed this torrent into an archive. Open it under Torrents." }
+        val linkFor = selected.zip(torrent.links).associate { (file, link) -> file.id to link }
+        val download = unrestrictLinks(listOf(linkFor.getValue(video.id))).first()
+        val media = download.asCastableMedia() ?: error("This file is not a video.")
+        val videoNames = selected.map { it.path.substringAfterLast('/') }.filter { normalizedCastContentType(null, it)?.startsWith("video/") == true }
+        val subtitles = selected
+            .filter { subtitleMimeType(it.path) != null && (videoNames.size == 1 || subtitleMatches(video.path.substringAfterLast('/'), it.path.substringAfterLast('/'))) }
+            .take(MAX_SUBTITLE_FILES)
+            // A subtitle that fails to load is no reason to refuse the video.
+            .flatMap { file ->
+                try {
+                    unrestrictLinks(listOf(linkFor.getValue(file.id)))
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            }
+        return playbackRequest(download, media, listOf(download) + subtitles).copy(torrentId = torrentId, fileId = fileId)
+    }
+
     // Ask Real-Debrid to transcode a file id and return a progressive MP4 URL capped at a
     // sane resolution, so casting a 4K original doesn't peg the renderer's bandwidth. Prefer
     // progressive MP4 (plays on both Chromecast and DLNA); HLS/DASH are last resorts.
-    suspend fun streamLink(id: String): StreamLink? {
+    // The in-app player asks for HLS first because, unlike the live MP4, it can be seeked.
+    suspend fun streamLink(id: String, preferHls: Boolean = false): StreamLink? {
         val transcode = api.transcode(requireSession().authHeader(), id)
+        val hls = (transcode["apple"] as? kotlinx.serialization.json.JsonObject)?.let { pickQuality(it) }
+            ?.let { StreamLink(it, HLS_CONTENT_TYPE) }
+        if (preferHls && hls != null) return hls
         val mp4 = (transcode["liveMP4"] as? kotlinx.serialization.json.JsonObject)?.let { pickQuality(it) }
         if (mp4 != null) return StreamLink(mp4, "video/mp4")
         val webm = (transcode["h264WebM"] as? kotlinx.serialization.json.JsonObject)?.let { pickQuality(it) }
         if (webm != null) return StreamLink(webm, "video/webm")
-        val hls = (transcode["apple"] as? kotlinx.serialization.json.JsonObject)?.let { pickQuality(it) }
-        if (hls != null) return StreamLink(hls, "application/x-mpegURL")
-        return null
+        return hls
     }
 
     // Prefer a capped resolution (lighter = less buffering) over the full-res transcode.
@@ -513,7 +603,7 @@ fun statusLabel(status: String): String = when (status) {
     "downloading" -> "Downloading"
     "queued" -> "Queued"
     "waiting_files_selection" -> "Needs files"
-    "magnet_resolved" -> "Resolving"
+    "magnet_conversion", "magnet_resolved" -> "Resolving"
     "magnet_error" -> "Magnet error"
     "virus" -> "Virus detected"
     "dead" -> "Dead"
@@ -550,6 +640,7 @@ fun fmtTimeRel(isoString: String, now: Instant = Instant.now()): String {
     val hours = TimeUnit.MINUTES.toHours(mins)
     val days = TimeUnit.HOURS.toDays(hours)
     return when {
+        days >= 365 -> "${days / 365}y ago"
         days > 0 -> "${days}d ago"
         hours > 0 -> "${hours}h ago"
         mins > 0 -> "${mins}m ago"
@@ -568,6 +659,36 @@ fun premiumDaysLeft(expirationIso: String?, today: LocalDate = LocalDate.now()):
     if (expirationIso == null) return 0
     val expiration = Instant.parse(expirationIso).atZone(ZoneId.systemDefault()).toLocalDate()
     return kotlin.math.max(0, java.time.temporal.ChronoUnit.DAYS.between(today, expiration).toInt())
+}
+
+// Videos and their subtitles, without samples. Falls back to everything for other torrents.
+fun playableFileIds(files: List<RealDebridTorrentFile>): String {
+    val videos = files.filter { normalizedCastContentType(null, it.path)?.startsWith("video/") == true }
+    val fullVideos = videos.filterNot { Regex("\\bsample\\b", RegexOption.IGNORE_CASE).containsMatchIn(it.path) }.ifEmpty { videos }
+    if (fullVideos.isEmpty()) return "all"
+    val subtitles = files.filter { subtitleMimeType(it.path) != null }
+    return (fullVideos + subtitles).map { it.id }.sorted().joinToString(",")
+}
+
+fun realDebridErrorMessage(error: Throwable, fallback: String): String {
+    if (error is java.io.IOException) return "Can't reach Real-Debrid. Check your connection."
+    val http = error as? retrofit2.HttpException ?: return error.message ?: fallback
+    return realDebridErrorMessage(http.response()?.errorBody()?.string().orEmpty(), fallback)
+}
+
+fun realDebridErrorMessage(body: String, fallback: String): String {
+    val code = runCatching {
+        ((Json.parseToJsonElement(body) as kotlinx.serialization.json.JsonObject)["error_code"] as kotlinx.serialization.json.JsonPrimitive).content.toInt()
+    }.getOrNull()
+    return when (code) {
+        8 -> "Your Real-Debrid session has expired. Sign in again."
+        20 -> "This needs a premium Real-Debrid account."
+        21 -> "Too many active torrents on Real-Debrid. Wait for one to finish or delete one."
+        23, 36 -> "You have reached your Real-Debrid traffic limit."
+        34 -> "Too many requests to Real-Debrid. Wait a minute and try again."
+        35 -> "Real-Debrid blocks this torrent for copyright reasons."
+        else -> fallback
+    }
 }
 
 fun flattenDirectLinks(links: List<String>): List<String> = links.filter { it.isNotBlank() }.distinct()

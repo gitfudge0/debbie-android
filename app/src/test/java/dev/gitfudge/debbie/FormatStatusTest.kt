@@ -27,6 +27,7 @@ class FormatStatusTest {
         assertEquals("1.0 MB/s", fmtSpeed(1_048_576))
         assertEquals("9m", fmtEta(1_000, 0.5, 1))
         assertEquals("2h ago", fmtTimeRel("2026-05-21T08:00:00Z", Instant.parse("2026-05-21T10:01:00Z")))
+        assertEquals("16y ago", fmtTimeRel("2010-05-21T08:00:00Z", Instant.parse("2026-05-22T08:00:00Z")))
     }
 
     @Test
